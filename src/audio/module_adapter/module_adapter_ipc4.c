@@ -18,6 +18,7 @@
 #include <sof/common.h>
 #include <sof/lib/cold.h>
 #include <sof/lib/mailbox.h>
+#include <sof/lib/vregion.h>
 #include <sof/ut.h>
 #include <sof/schedule/dp_schedule.h>
 #include <module/module/interface.h>
@@ -159,7 +160,8 @@ static bool is_probe_module(struct ipc4_base_module_cfg *base_cfg)
 __cold int module_adapter_init_data(struct comp_dev *dev,
 				    struct module_config *dst,
 				    const struct comp_ipc_config *config,
-				    const void *spec)
+				    const void *spec,
+				    struct vregion *vreg)
 {
 	const struct ipc4_base_module_extended_cfg *cfg;
 	const struct ipc_config_process *args = spec;
@@ -199,17 +201,31 @@ __cold int module_adapter_init_data(struct comp_dev *dev,
 			if (n_in > IPC4_MAX_SRC_QUEUE || n_out > IPC4_MAX_DST_QUEUE)
 				return -EINVAL;
 
-			dst->nb_input_pins = n_in;
-			dst->nb_output_pins = n_out;
-			dst->input_pins = sof_ctx_alloc(dev->mod->priv.resources.alloc,
-							 SOF_MEM_FLAG_USER | SOF_MEM_FLAG_COHERENT,
-							 pinsz, 0);
-			if (!dst->input_pins)
+			/*
+			 * A DP module is created in kernel mode, and its allocation
+			 * context is in user-writable memory: take the pins from
+			 * the lifetime area of its region, which the kernel holds.
+			 * They are freed with the region. The module configuration
+			 * is user-writable too, so fill the pins through a local
+			 * pointer and only then publish it.
+			 */
+			struct ipc4_input_pin_format *pins;
+
+			if (vreg)
+				pins = vregion_lifetime_alloc_align(vreg, pinsz, 0, true);
+			else
+				pins = sof_ctx_alloc(dev->mod->priv.resources.alloc,
+						     SOF_MEM_FLAG_USER | SOF_MEM_FLAG_COHERENT,
+						     pinsz, 0);
+			if (!pins)
 				return -ENOMEM;
 
-			dst->output_pins = (void *)&dst->input_pins[n_in];
-			memcpy_s(dst->input_pins, pinsz,
-				 &cfg->base_cfg_ext.pin_formats[0], pinsz);
+			memcpy_s(pins, pinsz, &cfg->base_cfg_ext.pin_formats[0], pinsz);
+
+			dst->nb_input_pins = n_in;
+			dst->nb_output_pins = n_out;
+			dst->input_pins = pins;
+			dst->output_pins = (void *)&pins[n_in];
 		}
 	}
 
